@@ -187,7 +187,11 @@ impl Validator {
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
                 method(result, 3);
-            get_status(result, &mut status);
+            let hr = get_status(result, &mut status);
+            if hr < 0 {
+                release(result);
+                return Err(format!("GetStatus failed: {hr:#x}"));
+            }
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
@@ -217,5 +221,115 @@ impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const E_FAIL: Hresult = 0x8000_4005_u32 as i32;
+    static RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn qi(_: Object, _: *const Guid, out: *mut *mut c_void) -> Hresult {
+        // SAFETY: COM passes a valid out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+        0x8000_4002_u32 as i32 // E_NOINTERFACE
+    }
+    unsafe extern "system" fn add_ref(_: Object) -> u32 {
+        1
+    }
+    unsafe extern "system" fn release(_: Object) -> u32 {
+        RELEASES.fetch_add(1, Ordering::Relaxed) as u32 + 1
+    }
+
+    #[repr(C)]
+    struct FakeResult {
+        vtable: *const ResultVtable,
+    }
+
+    /// `GetStatus` fails and leaves the caller's `status` at its initial zero.
+    unsafe extern "system" fn result_status(_: Object, _status: *mut Hresult) -> Hresult {
+        E_FAIL
+    }
+    unsafe extern "system" fn result_errors(_: Object, out: *mut Object) -> Hresult {
+        // SAFETY: COM passes a valid out pointer.
+        unsafe { *out = std::ptr::null_mut() };
+        0
+    }
+
+    #[repr(C)]
+    struct ResultVtable {
+        qi: unsafe extern "system" fn(Object, *const Guid, *mut *mut c_void) -> Hresult,
+        add_ref: unsafe extern "system" fn(Object) -> u32,
+        release: unsafe extern "system" fn(Object) -> u32,
+        status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult,
+        status_stream: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult,
+        errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult,
+    }
+
+    static RESULT_VTABLE: ResultVtable = ResultVtable {
+        qi,
+        add_ref,
+        release,
+        status: result_status,
+        status_stream: result_status,
+        errors: result_errors,
+    };
+
+    #[repr(C)]
+    struct FakeValidator {
+        vtable: *const ValidatorVtable,
+        result: Object,
+    }
+
+    unsafe extern "system" fn validate(
+        this: Object,
+        _blob: *mut Blob,
+        flags: u32,
+        out: *mut Object,
+    ) -> Hresult {
+        // SAFETY: `this` is the `FakeValidator` we made in the test.
+        unsafe {
+            assert_eq!(flags, IN_PLACE_EDIT);
+            *out = (*this.cast::<FakeValidator>()).result;
+        }
+        0
+    }
+
+    #[repr(C)]
+    struct ValidatorVtable {
+        qi: unsafe extern "system" fn(Object, *const Guid, *mut *mut c_void) -> Hresult,
+        add_ref: unsafe extern "system" fn(Object) -> u32,
+        release: unsafe extern "system" fn(Object) -> u32,
+        validate: unsafe extern "system" fn(Object, *mut Blob, u32, *mut Object) -> Hresult,
+    }
+
+    static VALIDATOR_VTABLE: ValidatorVtable = ValidatorVtable {
+        qi,
+        add_ref,
+        release,
+        validate,
+    };
+
+    #[test]
+    fn a_status_that_cannot_be_read_fails_validation() {
+        RELEASES.store(0, Ordering::Relaxed);
+        let mut result = FakeResult {
+            vtable: &RESULT_VTABLE,
+        };
+        let result: Object = (&raw mut result).cast();
+        let mut validator = FakeValidator {
+            vtable: &VALIDATOR_VTABLE,
+            result,
+        };
+        let object: Object = (&raw mut validator).cast();
+        let mut v = Validator { object };
+        let mut container = [0u8; 4];
+        let error = v.validate(&mut container).unwrap_err();
+        assert!(error.contains("GetStatus failed"), "{error}");
+        drop(v);
+        assert_eq!(RELEASES.load(Ordering::Relaxed), 2);
     }
 }
