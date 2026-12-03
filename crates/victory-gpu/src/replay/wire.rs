@@ -599,6 +599,13 @@ impl Frame {
         if !from.bytes.is_empty() {
             return Err(Bad("bytes after its end").into());
         }
+        // The replay reads `state[0]` of every resource (and the last state
+        // of both sides of a barrier). A frame with no states is not one the
+        // recorder could have made: refuse it here, where it can be said,
+        // instead of panicking later.
+        if frame.resources.iter().any(|r| r.state.is_empty()) {
+            return Err(Bad("a resource has no start state").into());
+        }
         Ok(frame)
     }
 }
@@ -982,5 +989,12 @@ pub(crate) mod tests {
         assert_eq!(Frame::read(&path).unwrap(), frame);
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
+        // A frame with a state vector the recorder never writes is said to
+        // be bad, not left for the replay to index.
+        let mut no_state = frame.clone();
+        no_state.resources[0].state.clear();
+        no_state.write(&path).unwrap();
+        let error = Frame::read(&path).unwrap_err();
+        assert!(error.to_string().contains("no start state"), "{error}");
     }
 }
